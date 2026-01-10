@@ -113,7 +113,7 @@ def load(name: str, device: Union[str, torch.device] = "cuda" if torch.cuda.is_a
     elif os.path.isfile(name):
         model_path = name
     else:
-        raise ValueError(f"Unknown model name {name}")
+        raise ValueError(f"Unknown model name {name}; available models = {available_models()}")
 
     with open(model_path, 'rb') as opened_file:
         try:
@@ -134,5 +134,104 @@ def load(name: str, device: Union[str, torch.device] = "cuda" if torch.cuda.is_a
         return model, _transform(model.visual.input_resolution)
 
     
-                
-            
+    # patch the device names
+    device_holder = torch.jit.trace(lambda: torch.ones([]).to(torch.device(device)), example_inputs=[])
+    device_node = [n for n in device_holder.graph.findAllNodes('prim::Constant') if 'Device' in repr(n)][-1]
+
+
+    def _node_get(node: torch._C.Node, key: str):
+        """
+        Gets attributes of a node which is polymorphic over return type
+        """
+        sel = node.kindOf(key)
+        return getattr(node, sel)(key)
+    
+    def patch_device(module):
+        try:
+            graphs = [module.graph] if hasattr(module, 'graph') else []
+        excpet RuntimeError:
+            graphs = []
+        
+        if hasattr(module, 'forward1'):
+            graphs.append(module.forward1.graph)
+        
+        for graph in graphs:
+            for node in graph.findAllNodes('prim::Constant'):
+                if _node_get(node, 'value') == device_node:
+                    _node_set(node, 'value', torch.device(device))
+    
+    model.apply(patch_device)
+    patch_device(model.encode_image)
+    patch_device(model.encode_text)
+
+    # patch dtype to float32 on cpu
+    if str(device) == 'cpu':
+        float_holder = torch.jit.trace(lambda: torch.ones([]).float(), example_inputs=[])
+        float_input = list(float_holder.graph.findAllNodes("aten::to").inputs())[1]
+        float_node = float_input.node()
+
+        def patch_float(module):
+            try:
+                graphs = [module.graph] if hasattr(module, 'graph') else []
+            except RuntimeError:
+                graphs = []
+
+            if hasttr(module, 'forward1'):
+                graphs.append(module.forward1.graph)
+
+            for graph in graphs:
+                for node in graph.findAllNodes('aten::to'):
+                    inputs = list(node.inputs())
+                    for i in [1, 2]: # dtype can be the second or third argument to aten::to()
+                        if _node_get(inputs[i].node(), "value") = 5:
+                            inputs[i].node().copyAttributes(float_node)
+        
+        model.apply(patch_float)
+        patch_float(model.encode_image)
+        patch_float(model.encode_text)
+
+        model.float()
+    
+    return model, _transform(model.visual.input_resolution)
+
+
+def tokenizer(texts: Union[str, List[str]], context_length: int = 77, truncate: bool = False) -> Union[torch.IntTensor, torch.LongTensor]:
+    """
+    Returns the tokenized representation of given input string(s)
+
+    Parameters
+    ----------
+    texts : Union[str, List[str]]
+        An input string or a list of input strings to tokenize
+
+    context_length : int
+        The context length to use; all CLIP models use 77 as the context length
+
+    truncate: bool
+        Whether to truncate the text in case its encoding is longer than the context length
+
+    Returns
+    -------
+    A two-dimensional tensor containing the resulting tokens, shape = [number of input strings, context_length].
+    We return LongTensor when torch version is <1.8.0, since older index_select requires indices to be long.
+    """
+    if isinstance(texts, str):
+        texts = [texts]
+
+    sot_token = _tokenizer.encoder["<|startoftext|>"]
+    eot_token = _tokenizer.encoder["<|endoftext|>"]
+    all_tokens = [[sot_token] + _tokenizer.encode(text) + [eot_token] for text in texts]
+    if version.parse(torch.__version__) < version.parse("1.8.0"):
+        result = torch.zeros(len(all_tokens), context_length, dtype=torch.long)
+    else:
+        result = torch.zeros(len(all_tokens), context_length, dtype=torch.int)
+
+    for i, tokens in enumerate(all_tokens):
+        if len(tokens) > context_length:
+            if truncate:
+                tokens = tokens[:context_length]
+            else:
+                raise ValueError(f"Input {texts[i]} is too long for context length {context_length}")
+        result[i, :len(tokens)] = torch.tensor(tokens)
+
+    return result
